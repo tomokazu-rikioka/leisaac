@@ -11,7 +11,7 @@ LeIsaac は LeRobot と Isaac Sim / Isaac Lab を接続するロボット研究�
 |------|------|
 | OS | Windows 11 / Linux |
 | GPU | NVIDIA RTX シリーズ (VRAM 12GB以上推奨) |
-| NVIDIA Driver | 570.86 以上 (CUDA 12.8 対応) |
+| NVIDIA Driver | 570.86 〜 572.x 推奨 (CUDA 12.8 対応) |
 | ツール | uv, git |
 | ハードウェア (テレオペ時) | SO101 Leader アーム + USB ケーブル |
 
@@ -24,8 +24,11 @@ LeIsaac は LeRobot と Isaac Sim / Isaac Lab を接続するロボット研究�
 
 ### 1. NVIDIAドライバーの確認・更新
 
-https://www.nvidia.com/download/index.aspx から最新ドライバーをインストール。
+https://www.nvidia.com/download/index.aspx からドライバーをインストール。
 Game Ready / Studio どちらでも可。
+
+> **注意:** ドライバが新しすぎると Isaac Sim 5.1 が `omni.syntheticdata.plugin.dll` でクラッシュ (exit code 139) する場合がある。
+> 595.x 系で発生を確認。**572.x 系** (Studio Driver 572.83 等) を推奨。
 
 ```bash
 nvidia-smi
@@ -128,6 +131,48 @@ uv pip install numpy==1.26.0 h5py==3.12.1
 
 SO101 アームがランダムに動き、シミュレーションが進行すれば環境構築成功。
 
+### 9. アセットの配置
+
+ローカルスクリプト (`collect_pick_orange.py` 等) は `assets/` ディレクトリの USD ファイルを参照する。
+`envhub_teleop_example.py` のように HuggingFace Hub 経由で環境を作成するスクリプトはアセットが自動ダウンロードされるが、
+`parse_env_cfg` でローカルの設定クラスを使うスクリプトはローカルにアセットが必要。
+
+HuggingFace Hub からダウンロードする:
+
+```bash
+huggingface-cli download LightwheelAI/leisaac_env assets --include "assets/**" --local-dir .
+```
+
+`assets/scenes/kitchen_with_orange/scene.usd` 等が存在すれば OK。
+
+## データ収集 (ステートマシン自動生成)
+
+ステートマシンによる自動データ収集を行い、LeRobot データセット形式で保存する。
+
+```bash
+# 3エピソード収集 (LeRobot形式)
+.venv/Scripts/python scripts/collect_pick_orange.py \
+  --num_demos 3 \
+  --use_lerobot_recorder \
+  --lerobot_dataset_repo_id ricky0526/pick_orange_dataset
+
+# カメラ選択 (wristのみ)
+.venv/Scripts/python scripts/collect_pick_orange.py \
+  --num_demos 50 --cameras wrist
+
+# 既存データセットへの追加
+.venv/Scripts/python scripts/collect_pick_orange.py \
+  --num_demos 20 --resume \
+  --use_lerobot_recorder \
+  --lerobot_dataset_repo_id ricky0526/pick_orange_dataset
+```
+
+> **再実行時の注意:** 前回の実行が途中で失敗した場合、LeRobot のキャッシュディレクトリが残っていると
+> `FileExistsError` になる。`--resume` を付けるか、キャッシュを削除してから再実行する:
+> ```bash
+> rm -rf ~/.cache/huggingface/lerobot/<repo_id>
+> ```
+
 ## テレオペレーション
 
 SO101 Leader アームでシミュレーション上の Follower を操作する。
@@ -173,12 +218,15 @@ Windows では `COM4` のようなポート名が表示される。
 ```
 leisaac/
 ├── .venv/                          # Python 3.11 仮想環境
+├── assets/                         # USD シーン・ロボットアセット (HuggingFace Hub から取得)
 ├── upstream-leisaac/               # 公式 LeIsaac リポジトリ (サブモジュール含む)
 │   └── dependencies/
 │       └── IsaacLab/               # IsaacLab ソース
 ├── scripts/
 │   ├── envhub_random_action.py     # ランダムアクション動作確認
-│   └── envhub_teleop_example.py    # テレオペレーション
+│   ├── envhub_teleop_example.py    # テレオペレーション
+│   ├── collect_pick_orange.py      # PickOrange 自動データ収集
+│   └── teleop_pick_orange.py       # PickOrange テレオペデータ収集
 ├── docs/
 │   ├── setup-guide.md
 │   └── troubleshooting.md

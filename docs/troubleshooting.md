@@ -132,6 +132,56 @@ from lerobot.utils.robot_utils import busy_wait
 
 ---
 
+## `omni.syntheticdata.plugin.dll` でクラッシュ (exit code 139)
+
+NVIDIA ドライバが新しすぎると Isaac Sim 5.1 のカメラレンダリングパイプラインでセグメンテーションフォルトが発生する。
+595.x 系で発生を確認。
+
+```
+[Fatal] [carb.crashreporter-breakpad.plugin] 000: omni.syntheticdata.plugin.dll!+0x44513
+```
+
+**対処:** ドライバを 572.x 系にダウングレードする。
+
+- https://www.nvidia.com/download/index.aspx から Studio Driver 572.83 等を選択
+- ヘッドレスモード (`--headless`) でも同様にクラッシュする (Vulkan で `rtx driver verification failed`)
+
+---
+
+## `FileExistsError` (LeRobot データセットキャッシュ)
+
+`collect_pick_orange.py` を `--use_lerobot_recorder` で実行した際、前回の不完全なキャッシュが残っていると発生する。
+
+```
+FileExistsError: [WinError 183] ...: 'C:\Users\<user>\.cache\huggingface\lerobot\<repo_id>'
+```
+
+**対処:** キャッシュを削除して再実行する。
+
+```bash
+rm -rf ~/.cache/huggingface/lerobot/<repo_id>
+```
+
+または `--resume` フラグを付けて既存データセットに追記する。
+
+---
+
+## `TypeError: LeRobotDataset.save_episode() got an unexpected keyword argument 'parallel_encoding'`
+
+leisaac 0.3.0 が `save_episode(parallel_encoding=False)` を呼ぶが、lerobot 0.4.1 ではこの引数が存在しない。
+
+**対処:** `.venv/Lib/site-packages/leisaac/enhance/datasets/lerobot_dataset_handler.py` の 79行目を修正する。
+
+```python
+# NG
+self._lerobot_dataset.save_episode(parallel_encoding=False)
+
+# OK
+self._lerobot_dataset.save_episode()
+```
+
+---
+
 ## シリアルポートが見つからない
 
 SO101 Leader が認識されない場合:
