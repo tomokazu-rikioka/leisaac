@@ -1,9 +1,16 @@
-# envhub_teleop_example.py
+"""EnvHubからロードした環境でSO101リーダーアームによるテレオペレーションを行うサンプルスクリプト.
 
+使用例:
+    python scripts/envhub_teleop_example.py --port COM4
+    python scripts/envhub_teleop_example.py --port COM3 --fps 30
+    python scripts/envhub_teleop_example.py --env_name so101_pick_orange
+"""
+
+import argparse
 import logging
 import time
-import gymnasium as gym
 
+import gymnasium as gym
 from dataclasses import asdict, dataclass
 from pprint import pformat
 
@@ -95,14 +102,20 @@ def teleoperate(cfg: TeleoperateConfig):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="LeIsaac Hub teleoperation example")
+    parser.add_argument("--port", type=str, default="COM4", help="SO101リーダーアームのシリアルポート (default: COM4)")
+    parser.add_argument("--env_name", type=str, default="so101_pick_orange", help="環境名 (default: so101_pick_orange)")
+    parser.add_argument("--fps", type=int, default=60, help="制御ループの周波数 (default: 60)")
+    args = parser.parse_args()
+
     teleoperate(TeleoperateConfig(
         teleop=so101_leader.SO101LeaderConfig(
-            port="COM4",
+            port=args.port,
             id='leader',
             use_degrees=False,
         ),
-        env_name="so101_pick_orange",
-        fps=60,
+        env_name=args.env_name,
+        fps=args.fps,
     ))
 
 

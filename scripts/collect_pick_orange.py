@@ -34,8 +34,6 @@ if multiprocessing.get_start_method() != "spawn":
     multiprocessing.set_start_method("spawn", force=True)
 
 import argparse
-import os
-import signal
 import time
 
 from isaaclab.app import AppLauncher
@@ -95,68 +93,25 @@ import gymnasium as gym
 
 import leisaac.tasks  # noqa: F401 — register environments
 import torch
-from isaaclab.envs import DirectRLEnv, ManagerBasedRLEnv
-from isaaclab.managers import DatasetExportMode, TerminationTermCfg
+from isaaclab.envs import ManagerBasedRLEnv
+from isaaclab.managers import TerminationTermCfg
 from isaaclab_tasks.utils import parse_env_cfg
 from leisaac.datagen.state_machine import PickOrangeStateMachine
-from leisaac.enhance.managers import EnhanceDatasetExportMode, StreamingRecorderManager
 from leisaac.utils.env_utils import dynamic_reset_gripper_effort_limit_sim
+
+from _helpers import (
+    InterruptHandler,
+    RateLimiter,
+    configure_recording,
+    disable_camera,
+    disable_camera_observation,
+    disable_gravity_on_robot,
+    mark_episode_status,
+    setup_recorder,
+)
 
 TASK_NAME = "LeIsaac-SO101-PickOrange-v0"
 DEVICE_TYPE = "so101_state_machine"
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-class RateLimiter:
-    """Enforce a target loop rate in Hz."""
-
-    def __init__(self, hz: int):
-        self.hz = hz
-        self.last_time = time.time()
-        self.sleep_duration = 1.0 / hz
-        self.render_period = min(0.0166, self.sleep_duration)
-
-    def sleep(self, env):
-        next_wakeup = self.last_time + self.sleep_duration
-        while time.time() < next_wakeup:
-            time.sleep(self.render_period)
-            env.sim.render()
-        self.last_time += self.sleep_duration
-        if self.last_time < time.time():
-            while self.last_time < time.time():
-                self.last_time += self.sleep_duration
-
-
-def auto_terminate(env: ManagerBasedRLEnv | DirectRLEnv, success: bool):
-    """Mark current episode as success/failure for the recorder."""
-    if hasattr(env, "termination_manager"):
-        env.termination_manager.set_term_cfg(
-            "success",
-            TerminationTermCfg(
-                func=lambda env, s=success: torch.full(
-                    (env.num_envs,), s, dtype=torch.bool, device=env.device
-                )
-            ),
-        )
-        env.termination_manager.compute()
-    elif hasattr(env, "_get_dones"):
-        env.cfg.return_success_status = success
-
-
-def disable_camera(scene_cfg, camera_name: str):
-    """Remove a camera from the scene configuration."""
-    if hasattr(scene_cfg, camera_name):
-        setattr(scene_cfg, camera_name, None)
-
-
-def disable_camera_observation(obs_cfg, camera_name: str):
-    """Remove a camera observation term from the policy observations."""
-    if hasattr(obs_cfg, "policy") and hasattr(obs_cfg.policy, camera_name):
-        setattr(obs_cfg.policy, camera_name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -185,32 +140,12 @@ def configure_env(args):
         env_cfg.terminations.success = None
 
     # --- Recording ---
-    output_dir = os.path.dirname(args.dataset_file)
-    output_file_name = os.path.splitext(os.path.basename(args.dataset_file))[0]
-    if output_dir and not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-
-    if args.use_lerobot_recorder:
-        if args.resume:
-            env_cfg.recorders.dataset_export_mode = EnhanceDatasetExportMode.EXPORT_SUCCEEDED_ONLY_RESUME
-        else:
-            env_cfg.recorders.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
-    else:
-        if args.resume:
-            env_cfg.recorders.dataset_export_mode = EnhanceDatasetExportMode.EXPORT_ALL_RESUME
-            assert os.path.exists(args.dataset_file), (
-                f"Dataset file not found: {args.dataset_file}\n"
-                "Remove --resume to create a new dataset."
-            )
-        else:
-            env_cfg.recorders.dataset_export_mode = DatasetExportMode.EXPORT_ALL
-            assert not os.path.exists(args.dataset_file), (
-                f"Dataset file already exists: {args.dataset_file}\n"
-                "Use --resume to append, or delete the file."
-            )
-
-    env_cfg.recorders.dataset_export_dir_path = output_dir
-    env_cfg.recorders.dataset_filename = output_file_name
+    configure_recording(
+        env_cfg,
+        dataset_file=args.dataset_file,
+        resume=args.resume,
+        use_lerobot_recorder=args.use_lerobot_recorder,
+    )
 
     if not hasattr(env_cfg.terminations, "success"):
         setattr(env_cfg.terminations, "success", None)
@@ -219,24 +154,6 @@ def configure_env(args):
     )
 
     return env_cfg
-
-
-def setup_recorder(env, env_cfg, args):
-    """Replace the default recorder manager."""
-    del env.recorder_manager
-    if args.use_lerobot_recorder:
-        from leisaac.enhance.datasets.lerobot_dataset_handler import LeRobotDatasetCfg
-        from leisaac.enhance.managers.lerobot_recorder_manager import LeRobotRecorderManager
-
-        dataset_cfg = LeRobotDatasetCfg(
-            repo_id=args.lerobot_dataset_repo_id,
-            fps=args.lerobot_dataset_fps,
-        )
-        env.recorder_manager = LeRobotRecorderManager(env_cfg.recorders, dataset_cfg, env)
-    else:
-        env.recorder_manager = StreamingRecorderManager(env_cfg.recorders, env)
-        env.recorder_manager.flush_steps = 100
-        env.recorder_manager.compression = "lzf"
 
 
 # ---------------------------------------------------------------------------
@@ -260,14 +177,16 @@ def main():
 
     # Disable gravity on robot links
     import omni.usd
-    from pxr import PhysxSchema, UsdPhysics
 
     stage = omni.usd.get_context().get_stage()
-    for prim in stage.Traverse():
-        if "Robot" in str(prim.GetPath()) and prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            PhysxSchema.PhysxRigidBodyAPI.Apply(prim).CreateDisableGravityAttr(True)
+    disable_gravity_on_robot(stage)
 
-    setup_recorder(env, env_cfg, args_cli)
+    setup_recorder(
+        env, env_cfg,
+        use_lerobot_recorder=args_cli.use_lerobot_recorder,
+        lerobot_repo_id=args_cli.lerobot_dataset_repo_id,
+        lerobot_fps=args_cli.lerobot_dataset_fps,
+    )
 
     rate_limiter = RateLimiter(args_cli.step_hz)
 
@@ -286,18 +205,10 @@ def main():
         print(f"[INFO] Resuming from existing dataset with {resume_count} episodes.")
     recorded_count = resume_count
 
-    interrupted = False
-    recording_active = False
-
-    def signal_handler(signum, frame):
-        nonlocal interrupted
-        interrupted = True
-        print("\n[INFO] Ctrl+C detected. Finishing up...")
-
-    original_handler = signal.signal(signal.SIGINT, signal_handler)
+    handler = InterruptHandler()
 
     try:
-        while simulation_app.is_running() and not simulation_app.is_exiting() and not interrupted:
+        while simulation_app.is_running() and not simulation_app.is_exiting() and not handler.interrupted:
             with torch.inference_mode():
                 if env.cfg.dynamic_reset_gripper_effort_limit:
                     dynamic_reset_gripper_effort_limit_sim(env, DEVICE_TYPE)
@@ -313,13 +224,11 @@ def main():
                     status = "SUCCESS" if success else "FAILED"
                     print(f"[Episode] {status}")
 
-                    recording_active = False
-
                     if success:
-                        auto_terminate(env, True)
+                        mark_episode_status(env, True)
                         recorded_count += 1
                     else:
-                        auto_terminate(env, False)
+                        mark_episode_status(env, False)
 
                     # Sync count with recorder
                     actual = env.recorder_manager.exported_successful_episode_count + resume_count
@@ -330,25 +239,23 @@ def main():
                     # Check completion
                     if args_cli.num_demos > 0 and recorded_count >= args_cli.num_demos:
                         print(f"\n[DONE] All {args_cli.num_demos} demos collected!")
+                        # Flush the last episode before exiting
+                        env.recorder_manager.export_episodes([0])
                         break
 
                     env.reset()
                     sm.reset()
-                    auto_terminate(env, False)
+                    mark_episode_status(env, False)
                 else:
                     # --- Step the state machine ---
-                    if not recording_active:
-                        recording_active = True
-
                     sm.pre_step(env)
                     actions = sm.get_action(env)
                     env.step(actions)
                     sm.advance()
 
-                if rate_limiter:
-                    rate_limiter.sleep(env)
+                rate_limiter.sleep(env)
 
-            if interrupted:
+            if handler.interrupted:
                 break
 
     except Exception as e:
@@ -357,7 +264,7 @@ def main():
         print(f"\n[ERROR] {e}")
         traceback.print_exc()
     finally:
-        signal.signal(signal.SIGINT, original_handler)
+        handler.restore()
         if hasattr(env.recorder_manager, "finalize"):
             env.recorder_manager.finalize()
         env.close()
